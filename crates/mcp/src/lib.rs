@@ -4,9 +4,13 @@
 //! JSON-RPC 2.0, hand-written (no async runtime). The server exposes DeckZ as a set of MCP
 //! tools and resources and forwards everything to a [`Backend`]:
 //!
-//! - [`Remote`] talks to a running desktop app through its loopback JSON-lines control channel
-//!   (`deckz --control 7979`): one `{"id","method","params"}` line in, one
-//!   `{"id","ok","result"|"error"}` line out (see `docs/control-protocol.md`).
+//! - `agents::LiveBackend` (plain `deckz-cli mcp`) sends each call to the open window while the
+//!   AppZ's switch lets agents use DeckZ, through the connection file the window
+//!   publishes (`agents::Window`), and otherwise to a [`Headless`] session.
+//! - `Remote` authenticates with a running desktop app's per-launch token through the framework's
+//!   JSON-lines control client (`deckz-cli mcp --connect`, deprecated). Start the app with
+//!   `deckz --control 7979 --control-token-file PATH` and pass that file to the client with
+//!   `--control-token-file PATH` (see `docs/control-protocol.md`).
 //! - [`Headless`] hosts an in-process [`deckz_engine::Session`] and implements the
 //!   engine-level control-channel methods itself (rendering pages with `deckz-render`), so
 //!   agents can build layouts and look at them without a window.
@@ -15,13 +19,17 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 mod backend;
 mod headless;
 mod server;
 mod tools;
 
-pub use backend::{Backend, Remote};
-pub use headless::Headless;
+pub use backend::Backend;
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::Remote;
+pub use headless::{FOLDERS_METHOD, Headless, NEEDS_WINDOW};
 pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{ToolResult, call_tool, tool_definitions};
 
