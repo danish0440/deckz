@@ -9,7 +9,7 @@ use deckz_model::{MediaId, ShapeId, ShapeKind};
 use image::{GrayImage, Rgba, RgbaImage};
 use serde_json::{Value, json};
 
-use super::*;
+use super::{CommandSpec, NO_ID_SPACE, bad, cmd, has_selection, str_param, targets};
 use crate::{Result, Session};
 
 /// The effects offered: `a14` element name and label.
@@ -188,8 +188,16 @@ fn artistic_effect(s: &mut Session, p: &Value) -> Result<Value> {
                     (Some(m), Some(e)) => {
                         fill.media = m;
                         fill.artistic = Some(Artistic { effect: e.clone(), original });
+                        // The processed bitmap no longer matches the retained vector.
+                        fill.svg = None;
                     }
                     _ => {
+                        // Restoring the original bitmap retires any vector that
+                        // described the processed one; with no effect in place
+                        // the retained SVG still describes the current bitmap.
+                        if fill.artistic.is_some() {
+                            fill.svg = None;
+                        }
                         fill.media = original;
                         fill.artistic = None;
                     }
