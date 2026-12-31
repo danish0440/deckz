@@ -1,0 +1,234 @@
+//! The host bridge, for pages that embed DeckZ and keep its files (a Nextcloud app, a personal
+//! file server). The messages and the two transports are `craft::web_host`'s
+//! (storytold/craft-libs), the same contract as the other Craft apps' bridges, with the
+//! `deckz:` prefix. This module is DeckZ's part of it.
+//!
+//! - `?host=parent` (an `<iframe>`) talks to the same-origin parent over `postMessage`;
+//!   `data-host="page"` on the canvas (the page's own document, no iframe) uses DOM
+//!   `CustomEvent`s on the canvas instead. `?host=parent` wins when both are present. With no
+//!   parent, or a parent on another origin, there is no bridge: the normal app with downloads.
+//!   `?host_origin=` (a cross-origin parent the page names) is not supported at the craft-libs
+//!   revision this build pins: it is ignored, with a warning, and saves download.
+//! - `deckz:ready` (to the host): sent once the app is running and listening; send a file now. DeckZ
+//!   reads bytes, so it says `file: false` and a host sends `bytes`.
+//! - `deckz:open` (from the host): `{ name, bytes }`, bytes an `ArrayBuffer` or
+//!   `Uint8Array`, name a bare file name. It opens like a file picked with File › Open on the
+//!   desktop: a presentation sent with its name (.pptx, .potx, .ppsx, .deckz) has that name
+//!   as its file, so Save goes back to it; an outline (.txt, .md, .rtf), a file without a name and
+//!   a damaged file open untitled.
+//! - `deckz:save` (to the host): `{ name, saveAs, bytes }` (with the bytes as a transferred `ArrayBuffer` over `postMessage`) for
+//!   every file delivered through `Files::save` or `Files::write`. The host stores it and reports failures
+//!   itself. `saveAs` says whether the file becomes the presentation's file:
+//!   - Save: `false`. It writes the opened file under its own name and format (a .pptx stays a
+//!     .pptx), as the desktop app does. A name the parent never sent (an untitled presentation, an
+//!     outline, a file sent without a name, a repaired copy of a damaged file, a file the user
+//!     picked or dropped) is a new file: `true`, as for Save As, named `<title>.deckz` as
+//!     Save suggests on the desktop.
+//!   - Save As (File › Save As as .pptx or .deckz, Ctrl+Shift+S): `true`. The presentation is
+//!     now that file; the next Save sends its name with `false`.
+//!   - Export (PDF, pictures, outline, GIF, handouts, a Save As type that isn't a presentation)
+//!     and Print: `false`. They are copies; the presentation's file stays the same.
+//! - A presentation's own `.deckz` save also carries an `id`. Its presentation is marked saved
+//!   only when the host answers `deckz:saved { id }` in time, and only as it was when posted:
+//!   edits made since stay unsaved. The answer applies to the presentation the save was made from,
+//!   never to one that merely has the same content; a presentation closed before the answer is not
+//!   marked. With no answer within 30 s the bridge posts `deckz:failed { id, error }` and the
+//!   presentation stays unsaved. An export, a print copy and the other formats carry no `id`: they
+//!   are done once posted.
+//! - `deckz:dirty` whenever unsaved changes appear or go away (in any open presentation),
+//!   `deckz:failed` when the app couldn't start or refused a file of 2 GiB or larger.
+//!
+//! In host mode the app starts with an empty presentation instead of the sample, which gives way to
+//! the first file the host sends; the host guards leaving the page, and `?author=` names the user
+//! for comments.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use craft::web_host::web::{FileData, Host, Message};
+use deckz_engine::cmd::file::presentation_save_format;
+use deckz_engine::model::Presentation;
+use deckz_ui_egui::SlideApp;
+use deckz_ui_egui::save_origin::{self, SaveOrigin};
+
+use crate::save_acks::SaveAcks;
+
+/// The app id in the host messages (`deckz:ready`).
+const APP: &str = "deckz";
+
+/// The largest file a host may send. File › Open on the desktop refuses anything over 2 GiB.
+/// On wasm32 a `Vec` cannot hold 2 GiB (`isize::MAX` is one byte less), so a file of exactly
+/// 2 GiB is refused too, before its bytes are copied.
+const MAX_OPEN_BYTES: f64 = 2_147_483_648.0;
+
+/// The longest user name taken from `?author=` (the preferences' own limit).
+const MAX_AUTHOR_CHARS: usize = 256;
+
+/// What a confirmed `.deckz` save applies to: the document it was made from (its session
+/// identity) and the snapshot posted. Fixed when the save is posted.
+type Confirmation = (u64, Arc<Presentation>);
+
+thread_local! {
+    /// The bridge [`Bridge::detect`] connected, for [`page_save`]: the file service takes its page
+    /// callback as `Send + Sync`, which a bridge (it holds `Rc`s) is not.
+    static CONNECTED: RefCell<Option<Bridge>> = const { RefCell::new(None) };
+}
+
+/// The page that keeps DeckZ's files: the connection, files waiting for the app to open, and
+/// the `.deckz` saves waiting for the page's confirmation.
+#[derive(Clone)]
+pub struct Bridge {
+    host: Rc<Host>,
+    /// Files the host sent (the name, if it sent one), waiting for the next frame.
+    opened: Rc<RefCell<Vec<(Option<String>, Vec<u8>)>>>,
+    /// `.deckz` saves waiting for `deckz:saved`, with what each confirmation applies to.
+    acks: Rc<RefCell<SaveAcks<Confirmation>>>,
+    /// Save ids the host confirmed in time, waiting for the next frame.
+    confirmed: Rc<RefCell<Vec<u64>>>,
+    /// The app's context, to wake the app when a save is posted or confirmed.
+    repaint: Rc<RefCell<Option<egui::Context>>>,
+}
+
+impl Bridge {
+    /// The bridge for this page, or `None` when DeckZ isn't hosted: no `?host=parent` and no
+    /// `data-host="page"` on `element` (the canvas, or the document's root when there is no canvas),
+    /// an unframed `?host=parent` page (it stays the normal app with downloads), or a parent on
+    /// another origin.
+    pub fn detect(element: &web_sys::Element) -> Option<Self> {
+        let bridge = Self {
+            host: Rc::new(Host::connect(APP, element)?),
+            opened: Rc::default(),
+            acks: Rc::default(),
+            confirmed: Rc::default(),
+            repaint: Rc::default(),
+        };
+        CONNECTED.with(|connected| *connected.borrow_mut() = Some(bridge.clone()));
+        Some(bridge)
+    }
+
+    /// `?author=`: the host's name for the user signs new comments.
+    pub fn set_author(app: &mut SlideApp, author: &str) {
+        let author: String = author.trim().chars().take(MAX_AUTHOR_CHARS).collect();
+        if !author.is_empty() {
+            app.session.prefs.author = author;
+        }
+    }
+
+    /// Tell the embedding page it can send files after the runner has started.
+    pub fn post_ready(&self) {
+        let _ = self.host.post_ready(env!("CARGO_PKG_VERSION"), false);
+    }
+
+    /// The app couldn't start (no WebGPU or WebGL2, for example): let the host say so.
+    pub fn post_failed(&self, error: &str) {
+        let _ = self.host.post_failed(error, None);
+    }
+
+    /// Opens the files the page sent since the last call.
+    pub fn open_files(&self, app: &mut SlideApp) {
+        let opened = std::mem::take(&mut *self.opened.borrow_mut());
+        for (name, bytes) in opened {
+            app.open_from_host(name.as_deref(), &bytes);
+        }
+    }
+
+    /// Posts a file the app would download to the page. A presentation's own `.deckz` save
+    /// (`origin`, taken from the file service's call, see [`page_save`]) waits for the page's
+    /// confirmation, which applies to that presentation as it was posted ([`Bridge::sync_saves`]).
+    /// A copy and the other formats carry no id: they are done once posted.
+    fn save(&self, name: &str, bytes: &[u8], save_as: bool, origin: Option<SaveOrigin>) -> Result<(), String> {
+        let Some(SaveOrigin { uid, snapshot }) = origin.filter(|_| presentation_save_format(name) == Some("deckz")) else {
+            return self.host.post_save(name, bytes, None, save_as);
+        };
+        let id = self.acks.borrow_mut().posted(name, js_sys::Date::now(), (uid, snapshot));
+        if let Err(error) = self.host.post_save(name, bytes, Some(&id.to_string()), save_as) {
+            self.acks.borrow_mut().forget(id);
+            return Err(error);
+        }
+        self.wake();
+        Ok(())
+    }
+
+    /// Once a frame, before the app's logic: apply the confirmations the host sent in time to the
+    /// presentations they were posted for, fail the saves it didn't confirm by their deadline, and
+    /// open what it sent.
+    pub fn sync_saves(&self, app: &mut SlideApp, ctx: &egui::Context) {
+        // Confirmations before expiry: one that arrived in time still applies in this frame. A
+        // presentation closed since the post is not found, so the confirmation applies to nothing.
+        for id in std::mem::take(&mut *self.confirmed.borrow_mut()) {
+            if let Some((uid, snapshot)) = self.acks.borrow_mut().confirm(id) {
+                app.session.confirm_saved(uid, snapshot, id);
+            }
+        }
+        let expired = self.acks.borrow_mut().expire(js_sys::Date::now());
+        for (id, name) in expired {
+            let error = format!("{name}: the host page didn't confirm the save");
+            if let Err(e) = self.host.post_failed(&error, Some(&id.to_string())) {
+                log::error!("couldn't report the unconfirmed save of {name}: {e}");
+            }
+        }
+        if self.acks.borrow().waiting() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// After each frame: tell the host when unsaved changes appear or go away (the crate does not
+    /// repeat a state it already reported). Any open presentation counts, not only the active one.
+    pub fn report_dirty(&self, app: &SlideApp) {
+        self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
+    }
+
+    fn wake(&self) {
+        if let Some(ctx) = self.repaint.borrow().as_ref() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Hear `deckz:open` and `deckz:saved` and queue them for the next frame.
+    pub fn listen(&self, ctx: egui::Context) {
+        *self.repaint.borrow_mut() = Some(ctx.clone());
+        let opened = self.opened.clone();
+        let host = self.host.clone();
+        let acks = self.acks.clone();
+        let confirmed = self.confirmed.clone();
+        self.host.listen(move |message| {
+            let (name, data) = match message {
+                Message::Open { name, data } => (name, data),
+                Message::Saved { id } => {
+                    // Judged on arrival: a confirmation after the deadline is left for the timeout.
+                    if let Ok(id) = id.parse::<u64>()
+                        && acks.borrow().counts(id, js_sys::Date::now())
+                    {
+                        confirmed.borrow_mut().push(id);
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
+                _ => return,
+            };
+            if data.size() >= MAX_OPEN_BYTES {
+                let label = name.as_deref().unwrap_or("a file");
+                log::warn!("host file {label} is 2 GiB or larger; not opened");
+                let _ = host.post_failed(&format!("{label} is 2 GiB or larger, which DeckZ's web build cannot open"), None);
+                return;
+            }
+            let FileData::Bytes(array) = data else {
+                log::warn!("host file {} came as a File; DeckZ reads bytes only; not opened", name.as_deref().unwrap_or("a file"));
+                return;
+            };
+            opened.borrow_mut().push((name, array.to_vec()));
+            ctx.request_repaint();
+        });
+    }
+}
+
+/// The embedding page's save for the file service: `None` when no page hosts the app, so the save
+/// downloads as it would without one. The file service calls this inside the save's call, so the
+/// origin the app stated for it ([`save_origin::posting`]) is taken here, once, before anything else
+/// can see it.
+pub fn page_save(name: &str, bytes: &[u8], save_as: bool) -> Option<Result<(), String>> {
+    let origin = save_origin::take();
+    let bridge = CONNECTED.with(|connected| connected.borrow().clone())?;
+    Some(bridge.save(name, bytes, save_as, origin))
+}
